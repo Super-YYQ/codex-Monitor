@@ -523,21 +523,111 @@ function Get-StatusDisplayModel {
 # ---------------------------------------------------------------------------
 # The zh-CN panel (§11)
 
+function Write-CliStatusLines {
+    param($lines, $c, [string]$MissingHint)
+    if ($c.found) {
+        Write-StatusRow $lines -Label 'CLI 状态' -Value '已找到' -Severity 'HEALTHY'
+        if ($c.path) { Write-StatusRow $lines -Label 'CLI 路径' -Value $c.path }
+    } else {
+        Write-StatusRow $lines -Label 'CLI 状态' -Value '未找到' -Severity 'ERROR'
+        Write-StatusRow $lines -Label '说明' -Value $MissingHint
+    }
+    if ($null -eq $c.liveOk -and $c.liveError) {
+        Write-StatusRow $lines -Label '实时连接检测' -Value "未执行（$($c.liveError)）" -Severity 'WARNING'
+    } elseif ($null -eq $c.liveOk) {
+        Write-StatusRow $lines -Label '实时连接检测' -Value '未执行' `
+            -Continuation @('提示：使用 status.ps1 -Live 进行只读连接检测')
+    } elseif ([bool]$c.liveOk) {
+        Write-StatusRow $lines -Label '实时连接检测' -Value '只读连接成功' -Severity 'HEALTHY'
+    } else {
+        Write-StatusRow $lines -Label '实时连接检测' -Value '连接失败' -Severity 'ERROR' `
+            -Continuation @($(if ($c.liveError) { "错误：$(Hide-SensitiveText $c.liveError)" } else { '' }))
+    }
+}
+
+function Write-CoordinationLines {
+    param($lines, $Model)
+    # ---- 多机协调 -----------------------------------------------------------
+    Write-StatusSection $lines '多机协调'
+    $co = $Model.coord
+    if ($co.localOnly) {
+        # §16.4 / DoD: LOCAL_ONLY is a running mode, not an UNSAFE alarm.
+        Write-StatusRow $lines -Label '当前模式' -Value '单机模式（LOCAL_ONLY）'
+        Write-StatusRow $lines -Label '本机角色' -Value $co.roleDisplay
+        Write-StatusRow $lines -Label 'Git 协调' -Value '未启用'
+        Write-StatusRow $lines -Label '说明' -Value '单台电脑使用正常；多台电脑同时运行时需启用 Git 协调'
+    } else {
+        Write-StatusRow $lines -Label '当前模式' -Value '多机协调（Git 租约）'
+        Write-StatusRow $lines -Label '本机角色' -Value $co.roleDisplay `
+            -Severity $(if ($co.role -eq 'LEADER') { 'HEALTHY' } elseif ($co.role -eq 'UNKNOWN') { 'WARNING' } else { 'INFO' })
+        if ($co.leaderOwner) {
+            $holder = if ($co.leaderLabel) { "$($co.leaderLabel) [$($co.leaderOwner)]" } else { $co.leaderOwner }
+            Write-StatusRow $lines -Label '负责人' -Value $holder
+        }
+        if ($co.leaseExpiresAt) { Write-StatusRow $lines -Label '租约到期' -Value $co.leaseExpiresAt }
+        $gitSev = 'WARNING'; $gitText = '未知'
+        if ($null -ne $co.gitReachable) {
+            if ([bool]$co.gitReachable) { $gitSev = 'HEALTHY'; $gitText = '可达' }
+            else { $gitSev = 'ERROR'; $gitText = '不可达' }
+        }
+        Write-StatusRow $lines -Label 'Git 协调' -Value $gitText -Severity $gitSev
+        if ($gitSev -eq 'ERROR') {
+            Write-StatusRow $lines -Label '说明' -Value '协调仓库不可达，自动锚定已失败关闭（不访问 Codex）' -Severity 'ERROR' `
+                -Continuation @($(if ($co.repoPath) { "仓库路径：$($co.repoPath)" } else { '' }))
+        }
+    }
+}
+
 function Write-AgyStatusLines {
-    param($Lines, $Agy, [switch]$English)
+    param($Lines, $Agy, [switch]$English, $Task, [datetime]$Now = (Get-Date))
     if (!$Agy) { return }
     Write-StatusSection $Lines 'AGY / Google Antigravity'
-    $slots = if ($Agy.armed) { $Agy.schedule -join ', ' } elseif ($English) { 'off' } else { '关闭' }
-    Write-StatusRow $Lines -Label $(if ($English) { 'Schedule' } else { '定时发送' }) -Value $slots
-    $ts = if ($Agy.lastReadAt) { ConvertTo-IsoString $Agy.lastReadAt } else { '-' }
-    Write-StatusRow $Lines -Label $(if ($English) { 'Last read' } else { '最近成功读取' }) -Value $ts
-    foreach ($w in $Agy.windows) {
-        $reset = if ($w.resetsAt) { ([datetimeoffset](ConvertTo-IsoString $w.resetsAt)).LocalDateTime.ToString('MM-dd HH:mm') } else { '-' }
-        $label = if ($English) { 'remaining / reset' } else { '剩余 / 重置' }
-        Add-StatusLine $Lines ('  {0}  {1}  {2}  {3:P1} / {4}' -f $w.group, $w.window, $label, $w.remaining, $reset)
+    if ($English) {
+        Write-StatusRow $Lines -Label 'CLI status' -Value $(if ($Agy.found) { 'Found' } else { 'Not found' })
+        if ($Agy.path) { Write-StatusRow $Lines -Label 'CLI path' -Value $Agy.path }
+        Write-StatusRow $Lines -Label 'Live probe' -Value $(if ($null -eq $Agy.liveOk) { 'Not run' } elseif ($Agy.liveOk) { 'OK' } else { 'Failed' })
+        Write-StatusRow $Lines -Label 'Schedule' -Value $(if ($Agy.armed) { $Agy.schedule -join ', ' } else { 'off' })
+        if ($Agy.armed) { Write-StatusRow $Lines -Label 'Model' -Value $(if ($Agy.model) { $Agy.model } else { 'CLI default' }) }
+    } else {
+        Write-CliStatusLines $Lines $Agy '请确认 agy.exe 已安装且在当前用户的 PATH 中'
+        if ($Agy.proxySource) {
+            Write-StatusRow $Lines -Label '代理来源' -Value $(if ($Agy.proxySource -eq 'codex.proxy') { '继承 codex.proxy' } else { 'agy.proxy' })
+        }
+        Write-StatusSection $Lines 'AGY 定时发送'
+        if ($Agy.armed) {
+            $mode = if ($Task -and !$Task.installed) { '已配置，等待安装计划任务' }
+                elseif ($Task -and !$Task.enabled) { '已配置，计划任务已禁用' }
+                elseif (!$Agy.found) { '已配置，等待 CLI 可用' }
+                else { '已开启，发送会消耗额度' }
+            Write-StatusRow $Lines -Label '功能状态' -Value $mode -Severity 'WARNING'
+            Write-StatusRow $Lines -Label '执行模型' -Value $(if ($Agy.model) { $Agy.model } else { '沿用 CLI 默认' })
+            Write-StatusRow $Lines -Label '定时时间' -Value (($Agy.schedule | Sort-Object) -join '、')
+            if ($Task.installed -and $Task.enabled) {
+                Write-StatusRow $Lines -Label '下个时间点' -Value (Get-NextScheduleSlotZh -Slots $Agy.schedule -Now $Now)
+            }
+            $today = if ($Agy.day -eq $Now.ToString('yyyy-MM-dd')) { [int]$Agy.attempts } else { 0 }
+            Write-StatusRow $Lines -Label '今日尝试 / 上限' -Value "$today / $($Agy.maxCallsPerDay)"
+        } else { Write-StatusRow $Lines -Label '功能状态' -Value '关闭，仅监控额度' }
     }
     if ($Agy.lastAttemptAt) {
-        Write-StatusRow $Lines -Label $(if ($English) { 'Last attempt' } else { '最近发送尝试' }) -Value "$(ConvertTo-IsoString $Agy.lastAttemptAt)  $($Agy.lastResult)"
+        Write-StatusRow $Lines -Label $(if ($English) { 'Last attempt' } else { '最近发送尝试' }) -Value "$(Format-StatusDateTime $Agy.lastAttemptAt)  $($Agy.lastResult)"
+    }
+    if (!$English) { Write-StatusSection $Lines 'AGY 额度' }
+    $ts = if ($Agy.lastReadAt) { Format-StatusDateTime $Agy.lastReadAt } elseif ($English) { 'No data yet' } else { '尚无成功读取记录' }
+    Write-StatusRow $Lines -Label $(if ($English) { 'Last read' } else { '最近成功读取' }) -Value $ts
+    $previousGroup = $null
+    foreach ($w in $Agy.windows) {
+        $reset = if ($w.resetsAt) { Format-StatusDateTime $w.resetsAt 'yyyy-MM-dd HH:mm' } else { '-' }
+        if ($English) {
+            Add-StatusLine $Lines ('  {0}  {1}  remaining / reset  {2:P1} / {3}' -f $w.group, $w.window, $w.remaining, $reset)
+        } else {
+            if ($previousGroup -ne $w.group) {
+                Add-StatusLine $Lines ('  ' + $w.group)
+                $previousGroup = $w.group
+            }
+            $label = switch ($w.window) { 'weekly' { '每周' } '5h' { '5 小时' } default { $w.window } }
+            Write-StatusRow $Lines -Indent 4 -Label $label -Value ('剩余 {0:P1}    重置 {1}' -f $w.remaining, $reset)
+        }
     }
     $issue = if ($Agy.liveError) { $Agy.liveError } elseif ($Agy.errorKind) { $Agy.errorKind } elseif ($Agy.outcome -in @('CLAIM_FAILED','FINALIZE_FAILED','QUOTA_EMPTY','LEASE_EXPIRED','DAILY_LIMIT')) { $Agy.outcome }
     if ($issue) {
@@ -576,6 +666,10 @@ function Get-StatusDisplayLines {
     # ---- 总体状态 -----------------------------------------------------------
     Write-StatusSection $lines '总体状态'
     $summary = [string]$Model.summary
+    if ($Status.agy -and !$Model.task.installed -and
+        (@($findings | Where-Object { $_.severity -eq 'ERROR' }).code -join ',') -eq 'TASK_NOT_INSTALLED') {
+        $summary = '等待安装计划任务'
+    }
     if (-not $summary) {
         $summary = switch ($Model.overall) { 'ERROR' { '运行异常' } 'WARNING' { '存在需要注意的配置' } default { '运行正常' } }
     }
@@ -583,7 +677,6 @@ function Get-StatusDisplayLines {
     Write-StatusRow $lines -Label '运行模式' -Value $Model.modeText
     Write-StatusRow $lines -Label '本机名称' -Value $(if ($Model.machineLabel) { $Model.machineLabel } else { '未设置' })
     Write-StatusRow $lines -Label '本机 ID' -Value $Model.machineId
-    Write-AgyStatusLines $lines $Status.agy
 
     # ---- 计划任务 -----------------------------------------------------------
     Write-StatusSection $lines '计划任务'
@@ -614,28 +707,16 @@ function Get-StatusDisplayLines {
         }
     }
 
+    $co = $Model.coord
+    if ($Status.agy) { Write-CoordinationLines $lines $Model }
+
     # ---- Codex --------------------------------------------------------------
     Write-StatusSection $lines 'Codex'
     $c = $Model.codex
-    if ($c.found) {
-        Write-StatusRow $lines -Label 'CLI 状态' -Value '已找到' -Severity 'HEALTHY'
-        if ($c.path) { Write-StatusRow $lines -Label 'CLI 路径' -Value $c.path }
-    } else {
-        Write-StatusRow $lines -Label 'CLI 状态' -Value '未找到' -Severity 'ERROR'
-        Write-StatusRow $lines -Label '说明' -Value '请设置 codex.command，或确认 codex 已在 PATH 中'
-    }
-    if ($null -eq $c.liveOk) {
-        Write-StatusRow $lines -Label '实时连接检测' -Value '未执行' `
-            -Continuation @('提示：使用 status.ps1 -Live 进行只读连接检测')
-    } elseif ([bool]$c.liveOk) {
-        Write-StatusRow $lines -Label '实时连接检测' -Value '只读连接成功' -Severity 'HEALTHY'
-    } else {
-        Write-StatusRow $lines -Label '实时连接检测' -Value '连接失败' -Severity 'ERROR' `
-            -Continuation @($(if ($c.liveError) { "错误：$(Hide-SensitiveText $c.liveError)" } else { '' }))
-    }
+    Write-CliStatusLines $lines $c '请设置 codex.command，或确认 codex 已在 PATH 中'
 
     # ---- AutoAnchor ---------------------------------------------------------
-    Write-StatusSection $lines $(if ($Status.agy) { 'Codex AutoAnchor 自动锚定' } else { 'AutoAnchor 自动锚定' })
+    Write-StatusSection $lines $(if ($Status.agy) { 'Codex 自动锚定' } else { 'AutoAnchor 自动锚定' })
     $aa = $Model.autoAnchor
     if (-not $aa.enabled) {
         # §11.1: the OFF state says plainly that no model is called (DoD: MonitorOnly
@@ -644,7 +725,10 @@ function Get-StatusDisplayLines {
         Write-StatusRow $lines -Label '功能状态' -Value '[关闭]' -Color 'DarkGray'
         Write-StatusRow $lines -Label '说明' -Value $(if ($Status.agy) { 'Codex 只读取额度，不会自动调用模型' } else { '当前只读取额度，不会自动调用模型' })
     } else {
-        Write-StatusRow $lines -Label '功能状态' -Value '已开启（Experimental）' -Severity 'WARNING'
+        $mode = if ($Status.agy -and !$t.installed) { '已配置，等待安装计划任务' }
+            elseif ($Status.agy -and !$t.enabled) { '已配置，计划任务已禁用' }
+            else { '已开启（Experimental）' }
+        Write-StatusRow $lines -Label '功能状态' -Value $mode -Severity 'WARNING'
         Write-StatusRow $lines -Label '工作模式' -Value (Format-WorkModeZh $aa.workMode)
         if ($aa.slots.Count -gt 0) { Write-StatusRow $lines -Label '定时时间' -Value ($aa.slots -join '、') }
         if ($aa.expiryWindows.Count -gt 0) {
@@ -661,7 +745,9 @@ function Get-StatusDisplayLines {
         } else {
             Write-StatusRow $lines -Label '今日已执行' -Value $capText
         }
-        if ($aa.slots.Count -gt 0 -and $aa.nextSlot) { Write-StatusRow $lines -Label '下一个槽位' -Value $aa.nextSlot }
+        if ($aa.slots.Count -gt 0 -and $aa.nextSlot -and (!$Status.agy -or ($t.installed -and $t.enabled))) {
+            Write-StatusRow $lines -Label $(if ($Status.agy) { '下个时间点' } else { '下一个槽位' }) -Value $aa.nextSlot
+        }
         if ($aa.lastAt) { Write-StatusRow $lines -Label '上次执行' -Value $aa.lastAt }
         # §16.5: an empty model must never render as an empty value.
         Write-StatusRow $lines -Label '执行模型' -Value $aa.modelText
@@ -679,13 +765,16 @@ function Get-StatusDisplayLines {
             if ($ep.stale -and $pv.validation -eq 'VALID') { $verdict = '待自动复查' }
             $sev = if ($pv.validation -eq 'VALID') { if ($ep.stale) { 'INFO' } else { 'HEALTHY' } } elseif ($pv.validation -eq 'INVALID') { 'ERROR' } else { 'WARNING' }
             Write-StatusRow $lines -Label '执行配置校验' -Value "$verdict（$origin）" -Severity $sev
-            Write-StatusRow $lines -Label '有效模型' -Value $(if ($pv.effectiveModel) { $pv.effectiveModel } else { '未知' })
-            Write-StatusRow $lines -Label '有效思考等级' -Value $(if ($pv.effectiveReasoningEffort) { $pv.effectiveReasoningEffort } else { '沿用 CLI 默认' })
-            Write-StatusRow $lines -Label '配置来源' -Value "$($pv.modelSource) / $($pv.reasoningEffortSource)"
-            Write-StatusRow $lines -Label '模型提供方' -Value $(if ($pv.modelProvider) { $pv.modelProvider } else { 'CLI 默认' })
-            Write-StatusRow $lines -Label '校验时间' -Value (Format-StatusDateTime $pv.validatedAt)
-            if ($ep.source -eq 'live' -and $pv.supportedReasoningEfforts) {
-                Write-StatusRow $lines -Label '支持思考等级' -Value ($pv.supportedReasoningEfforts -join ' / ')
+            if (!$Status.agy -or $Detailed -or $pv.validation -ne 'VALID' -or
+                $aa.model -ne $pv.effectiveModel -or $aa.effort -ne $pv.effectiveReasoningEffort) {
+                Write-StatusRow $lines -Label '有效模型' -Value $(if ($pv.effectiveModel) { $pv.effectiveModel } else { '未知' })
+                Write-StatusRow $lines -Label '有效思考等级' -Value $(if ($pv.effectiveReasoningEffort) { $pv.effectiveReasoningEffort } else { '沿用 CLI 默认' })
+                Write-StatusRow $lines -Label '配置来源' -Value "$($pv.modelSource) / $($pv.reasoningEffortSource)"
+                Write-StatusRow $lines -Label '模型提供方' -Value $(if ($pv.modelProvider) { $pv.modelProvider } else { 'CLI 默认' })
+                Write-StatusRow $lines -Label '校验时间' -Value (Format-StatusDateTime $pv.validatedAt)
+                if ($ep.source -eq 'live' -and $pv.supportedReasoningEfforts) {
+                    Write-StatusRow $lines -Label '支持思考等级' -Value ($pv.supportedReasoningEfforts -join ' / ')
+                }
             }
             if ($ep.reason) { Write-StatusRow $lines -Label '校验原因' -Value (Hide-SensitiveText $ep.reason) }
         }
@@ -703,35 +792,7 @@ function Get-StatusDisplayLines {
         }
     }
 
-    # ---- 多机协调 -----------------------------------------------------------
-    Write-StatusSection $lines '多机协调'
-    $co = $Model.coord
-    if ($co.localOnly) {
-        # §16.4 / DoD: LOCAL_ONLY is a running mode, not an UNSAFE alarm.
-        Write-StatusRow $lines -Label '当前模式' -Value '单机模式（LOCAL_ONLY）'
-        Write-StatusRow $lines -Label '本机角色' -Value $co.roleDisplay
-        Write-StatusRow $lines -Label 'Git 协调' -Value '未启用'
-        Write-StatusRow $lines -Label '说明' -Value '单台电脑使用正常；多台电脑同时运行时需启用 Git 协调'
-    } else {
-        Write-StatusRow $lines -Label '当前模式' -Value '多机协调（Git 租约）'
-        Write-StatusRow $lines -Label '本机角色' -Value $co.roleDisplay `
-            -Severity $(if ($co.role -eq 'LEADER') { 'HEALTHY' } elseif ($co.role -eq 'UNKNOWN') { 'WARNING' } else { 'INFO' })
-        if ($co.leaderOwner) {
-            $holder = if ($co.leaderLabel) { "$($co.leaderLabel) [$($co.leaderOwner)]" } else { $co.leaderOwner }
-            Write-StatusRow $lines -Label '负责人' -Value $holder
-        }
-        if ($co.leaseExpiresAt) { Write-StatusRow $lines -Label '租约到期' -Value $co.leaseExpiresAt }
-        $gitSev = 'WARNING'; $gitText = '未知'
-        if ($null -ne $co.gitReachable) {
-            if ([bool]$co.gitReachable) { $gitSev = 'HEALTHY'; $gitText = '可达' }
-            else { $gitSev = 'ERROR'; $gitText = '不可达' }
-        }
-        Write-StatusRow $lines -Label 'Git 协调' -Value $gitText -Severity $gitSev
-        if ($gitSev -eq 'ERROR') {
-            Write-StatusRow $lines -Label '说明' -Value '协调仓库不可达，自动锚定已失败关闭（不访问 Codex）' -Severity 'ERROR' `
-                -Continuation @($(if ($co.repoPath) { "仓库路径：$($co.repoPath)" } else { '' }))
-        }
-    }
+    if (!$Status.agy) { Write-CoordinationLines $lines $Model }
 
     # ---- Codex 额度 ---------------------------------------------------------
     Write-StatusSection $lines 'Codex 额度'
@@ -750,6 +811,8 @@ function Get-StatusDisplayLines {
         Write-StatusRow $lines -Label '剩余' -Value "$($w.remainingPct)%" -Indent 4
         if ($w.resetText) { Write-StatusRow $lines -Label '重置时间' -Value $w.resetText -Indent 4 }
     }
+
+    Write-AgyStatusLines $lines $Status.agy -Task $t -Now $Now
 
     # ---- 异常与建议 ---------------------------------------------------------
     Write-StatusSection $lines '异常与建议'

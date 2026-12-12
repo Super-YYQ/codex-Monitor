@@ -71,6 +71,7 @@ $script:CqkStatusFindingCatalog = @{
     LAST_ERROR_RECENT           = @{ severity = 'WARNING'; title = '最近错误记录'; action = '当前状态已恢复时无需手动处理，历史错误保留供排查'; titleEn = 'most recent error record'; actionEn = 'no manual repair is needed when the current status has recovered; the historical error is retained for diagnosis' }
     GIT_UNREACHABLE             = @{ severity = 'WARNING'; title = '日志仓库不可达'; action = '检查网络与 Git 凭证；本地日志仍会正常写入'; titleEn = 'log repository unreachable'; actionEn = 'check the network and Git credentials; local logs are still written' }
 
+    AGY_NOT_FOUND               = @{ severity = 'ERROR'; title = '未找到 AGY CLI'; action = '安装 Antigravity CLI 并确认当前用户的 PATH 包含 agy.exe 所在目录。'; titleEn = 'AGY CLI not found'; actionEn = 'Install Antigravity CLI and put agy.exe on the current user PATH.' }
     AGY_UNAVAILABLE             = @{ severity = 'WARNING'; title = 'AGY 额度暂不可用'; action = '检查 AGY 登录状态和代理配置，面板保留最近一次成功读取的额度。'; titleEn = 'AGY quota unavailable'; actionEn = 'Check AGY authentication and proxy settings. Quota values are from the last successful read.' }
 
     # ---- INFO: how it is running, not whether it is broken ---------------------
@@ -756,7 +757,9 @@ function Get-StatusAssessment {
 
     $agyError = & $gv 'agy.liveError'
     if (!$agyError) { $agyError = & $gv 'agy.errorKind' }
-    if ($agyError) {
+    if ($false -eq (& $gv 'agy.found')) {
+        Add-StatusFinding -Assessment $a -Code 'AGY_NOT_FOUND' -Now $Now
+    } elseif ($agyError) {
         Add-StatusFinding -Assessment $a -Code 'AGY_UNAVAILABLE' -Detail $agyError -Now $Now
     }
 

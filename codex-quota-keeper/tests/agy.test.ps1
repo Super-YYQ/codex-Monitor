@@ -1,11 +1,11 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/test-helper.ps1"
 foreach ($module in 'common','leader-lease','global-backoff','anchor-claim','agy','status-display') {
     . "$PSScriptRoot/../scripts/$module.ps1"
 }
 
 # Replace only the executable boundary. No installed CLI or external account needed.
-function Resolve-AgyCommand { return 'mock-agy.exe' }
+function Resolve-AgyCommand { if (!$script:missingCli) { return 'mock-agy.exe' } }
 function Invoke-External {
     param($FilePath, $ArgumentList, $TimeoutSeconds, $WorkingDirectory, $Environment, $StdinText)
     Assert-Equal 'mock-agy.exe' $FilePath
@@ -44,6 +44,19 @@ try {
     Assert-Equal 'BLOCKED' (Invoke-AgyCli $cfg $root).errorKind
     Assert-Equal 0 $calls.Count
     $proxy = $cfg.codex.proxy = 'http://proxy.invalid:8080'
+    $fresh = Get-AgyStatus $cfg $root
+    Assert-True $fresh.found 'CLI is detected before the first poll'
+    Assert-Equal 'mock-agy.exe' $fresh.path
+    Assert-Null $fresh.liveOk
+    Assert-Equal 'codex.proxy' $fresh.proxySource
+    $missingCli = $true
+    $missing = Get-AgyStatus $cfg $root -Live
+    Assert-False $missing.found
+    Assert-Equal 'CLI_NOT_FOUND' $missing.liveError
+    $assessment = Get-StatusAssessment -Status @{ agy=$missing; configOk=$true } -KeeperRoot $root -Config $cfg
+    Assert-Contains $assessment.findings.code 'AGY_NOT_FOUND'
+    Assert-Equal 0 $calls.Count 'no CLI process without a live probe and an executable'
+    $missingCli = $false
     Assert-Equal 'READ' (Invoke-AgyTick @tick)
     Assert-Equal 'usage' ($calls -join ',') 'monitor never sends'
     $cache = Get-AgyStatus $cfg $root
@@ -52,7 +65,10 @@ try {
     Assert-Null $cache.windows[2].resetsAt 'epoch for inactive window'
     $lines = New-Object 'System.Collections.Generic.List[object]'
     Write-AgyStatusLines $lines $cache
-    Assert-True (($lines.text -join ' ') -match 'Demo Models.*weekly.*51') 'cached quota appears in status'
+    Assert-True (($lines.text -join ' ') -match 'Demo Models.*每周.*51') 'cached quota appears in status'
+    $english = New-Object 'System.Collections.Generic.List[object]'
+    Write-AgyStatusLines $english $cache -English
+    Assert-True (($english.text -join ' ') -match 'CLI path.*mock-agy.exe.*Demo Models.*weekly.*51') 'English status includes CLI and quota'
     Assert-Equal 1 $calls.Count 'status stays offline'
     $task.enabled = $true
     $task.prompt = 'private task'
@@ -75,6 +91,21 @@ try {
     $task.schedule = @('08:00')
     $proxy = $cfg.agy.proxy = 'http://other.invalid:8080'
     Assert-Equal 0 @(Test-ConfigShape $cfg).Count
+    $fresh = Get-AgyStatus $cfg (Join-Path $root 'before-install')
+    $dual = @{ agy=$fresh; configOk=$true; task=@{installed=$false}; codex=@{found=$true;path='mock-codex.exe'} }
+    $panel = (Get-StatusDisplayLines -Status $dual -Config $cfg -KeeperRoot $root -Now $now).text -join ' '
+    Assert-True ($panel -match '【总体状态】.*【计划任务】.*【多机协调】.*【Codex】.*【Codex 额度】.*【AGY / Google Antigravity】.*【AGY 定时发送】.*【AGY 额度】.*【异常与建议】') 'shared context, contiguous provider sections, then findings'
+    Assert-True ($panel -match 'CLI 路径.*mock-agy.exe.*实时连接检测.*未执行.*agy.proxy.*已配置，等待安装.*mock-model.*08:00.*尚无成功读取记录') 'pre-install status is informative without a cache'
+    Assert-False ($panel -match 'other.invalid|private task|下个时间点') 'no secrets or next run before registration'
+    $live = Get-AgyStatus $cfg $root -Live
+    Assert-True $live.liveOk 'read-only live probe'
+    $failRead = 'proxyconnect refused'
+    $offline = Get-AgyStatus $cfg $root -Live
+    Assert-Equal $false $offline.liveOk
+    Assert-Equal 'PROXY_ERROR' $offline.liveError
+    Assert-Equal 3 $offline.windows.Count 'failed live check preserves previous quota'
+    $failRead = ''
+    Assert-False ($calls -contains '-p') 'status never sends a prompt'
     Assert-Null (Get-AgyDueSlot $cfg $now.AddHours(1)) 'late slots expire'
     $calls = @()
     $tick.Election.role = 'PASSIVE'

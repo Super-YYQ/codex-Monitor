@@ -74,22 +74,34 @@ function ConvertFrom-AgyUsage {
 
 function Get-AgyStatus {
     param([hashtable]$Config, [string]$KeeperRoot, [switch]$Live)
-    $state = Read-JsonFile (Join-Path (Get-RuntimeDir $KeeperRoot) 'agy.json')
+    $cachePath = Join-Path (Get-RuntimeDir $KeeperRoot) 'agy.json'
+    $state = Read-JsonFile $cachePath
     if ($state -isnot [hashtable]) {
         $state = @{}
-        if (Test-Path -LiteralPath (Join-Path (Get-RuntimeDir $KeeperRoot) 'agy.json')) {
-            $state.errorKind = 'STATE_INVALID'
-            return $state
-        }
+        if (Test-Path -LiteralPath $cachePath) { $state.errorKind = 'STATE_INVALID' }
     }
+    # Resolve locally even before the first scheduled poll. Never infer live
+    # connectivity from an old quota snapshot or expose the proxy URL.
+    $state.path = Resolve-AgyCommand
+    $state.found = [bool]$state.path
+    $state.liveOk = $null
+    $state.liveError = $null
+    $state.proxySource = if ($Config.agy.proxy) { 'agy.proxy' } else { 'codex.proxy' }
     $state.armed = Test-AgyArmed $Config
     $state.schedule = $Config.agy.autoAnchor.schedule
+    $state.model = $Config.agy.autoAnchor.model
+    $state.maxCallsPerDay = $Config.agy.autoAnchor.maxCallsPerDay
     if ($Live -and $Config.agy.enabled) {
+        if (!$state.found -or $state.errorKind -eq 'STATE_INVALID') {
+            $state.liveError = if (!$state.found) { 'CLI_NOT_FOUND' } else { 'STATE_INVALID' }
+            return $state
+        }
         $global = Get-GlobalBackoff -Config $Config -KeeperRoot $KeeperRoot -Agy
         if ($global.active -or !$global.reachable -or (Convert-BackoffUntilToTime (ConvertTo-IsoString $state.until)) -gt (Get-Date)) {
             $state.liveError = 'BACKOFF_OR_UNREACHABLE'
         } else {
             $read = Invoke-AgyCli -Config $Config -KeeperRoot $KeeperRoot
+            $state.liveOk = [bool]$read.ok
             if ($read.ok) {
                 $state.windows = $read.windows
                 $state.lastReadAt = Get-IsoTimestamp
