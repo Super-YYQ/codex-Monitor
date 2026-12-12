@@ -523,6 +523,28 @@ function Get-StatusDisplayModel {
 # ---------------------------------------------------------------------------
 # The zh-CN panel (§11)
 
+function Write-AgyStatusLines {
+    param($Lines, $Agy, [switch]$English)
+    if (!$Agy) { return }
+    Write-StatusSection $Lines 'AGY / Google Antigravity'
+    $slots = if ($Agy.armed) { $Agy.schedule -join ', ' } elseif ($English) { 'off' } else { '关闭' }
+    Write-StatusRow $Lines -Label $(if ($English) { 'Schedule' } else { '定时发送' }) -Value $slots
+    $ts = if ($Agy.lastReadAt) { ConvertTo-IsoString $Agy.lastReadAt } else { '-' }
+    Write-StatusRow $Lines -Label $(if ($English) { 'Last read' } else { '最近成功读取' }) -Value $ts
+    foreach ($w in $Agy.windows) {
+        $reset = if ($w.resetsAt) { ([datetimeoffset](ConvertTo-IsoString $w.resetsAt)).LocalDateTime.ToString('MM-dd HH:mm') } else { '-' }
+        $label = if ($English) { 'remaining / reset' } else { '剩余 / 重置' }
+        Add-StatusLine $Lines ('  {0}  {1}  {2}  {3:P1} / {4}' -f $w.group, $w.window, $label, $w.remaining, $reset)
+    }
+    if ($Agy.lastAttemptAt) {
+        Write-StatusRow $Lines -Label $(if ($English) { 'Last attempt' } else { '最近发送尝试' }) -Value "$(ConvertTo-IsoString $Agy.lastAttemptAt)  $($Agy.lastResult)"
+    }
+    $issue = if ($Agy.liveError) { $Agy.liveError } elseif ($Agy.errorKind) { $Agy.errorKind } elseif ($Agy.outcome -in @('CLAIM_FAILED','FINALIZE_FAILED','QUOTA_EMPTY','LEASE_EXPIRED','DAILY_LIMIT')) { $Agy.outcome }
+    if ($issue) {
+        Write-StatusRow $Lines -Label $(if ($English) { 'AGY warning' } else { 'AGY 提醒' }) -Value "$issue  $(ConvertTo-IsoString $Agy.until)" -Severity 'WARNING'
+    }
+}
+
 function Get-StatusDisplayLines {
     # Status + assessment -> ordered line objects. Everything the console and the
     # text/redirect/golden-snapshot views share, so the three cannot drift.
@@ -541,6 +563,7 @@ function Get-StatusDisplayLines {
     if ($Language -eq 'en-US') {
         # Maintainer/compat view (§14): the pre-v2.0 English text, unpainted.
         foreach ($row in ((Write-StatusTextEn -Status $Status) -split "`r?`n")) { Add-StatusLine $lines $row }
+        Write-AgyStatusLines $lines $Status.agy -English
         return $lines
     }
     if ($null -eq $Model) {
@@ -560,6 +583,7 @@ function Get-StatusDisplayLines {
     Write-StatusRow $lines -Label '运行模式' -Value $Model.modeText
     Write-StatusRow $lines -Label '本机名称' -Value $(if ($Model.machineLabel) { $Model.machineLabel } else { '未设置' })
     Write-StatusRow $lines -Label '本机 ID' -Value $Model.machineId
+    Write-AgyStatusLines $lines $Status.agy
 
     # ---- 计划任务 -----------------------------------------------------------
     Write-StatusSection $lines '计划任务'
@@ -611,14 +635,14 @@ function Get-StatusDisplayLines {
     }
 
     # ---- AutoAnchor ---------------------------------------------------------
-    Write-StatusSection $lines 'AutoAnchor 自动锚定'
+    Write-StatusSection $lines $(if ($Status.agy) { 'Codex AutoAnchor 自动锚定' } else { 'AutoAnchor 自动锚定' })
     $aa = $Model.autoAnchor
     if (-not $aa.enabled) {
         # §11.1: the OFF state says plainly that no model is called (DoD: MonitorOnly
         # 明确显示"不会调用模型"). Here the doc's value IS the tag (功能状态 : [关闭]),
         # so -Severity would double it; -Color paints without adding a prefix.
         Write-StatusRow $lines -Label '功能状态' -Value '[关闭]' -Color 'DarkGray'
-        Write-StatusRow $lines -Label '说明' -Value '当前只读取额度，不会自动调用模型'
+        Write-StatusRow $lines -Label '说明' -Value $(if ($Status.agy) { 'Codex 只读取额度，不会自动调用模型' } else { '当前只读取额度，不会自动调用模型' })
     } else {
         Write-StatusRow $lines -Label '功能状态' -Value '已开启（Experimental）' -Severity 'WARNING'
         Write-StatusRow $lines -Label '工作模式' -Value (Format-WorkModeZh $aa.workMode)

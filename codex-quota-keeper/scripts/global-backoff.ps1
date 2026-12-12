@@ -89,7 +89,8 @@ function Resolve-GlobalBackoffWrite {
         [string]$Reason,
         [string]$UntilIso,
         [hashtable]$Machine,
-        [bool]$AllowPush
+        [bool]$AllowPush,
+        [switch]$Agy
     )
     if (-not $AllowPush) { return @{ ok = $false; reason = 'git-unavailable'; retryable = $true } }
 
@@ -98,7 +99,8 @@ function Resolve-GlobalBackoffWrite {
     $branch = $coord.branch
     $machineId = $(if ($Machine) { [string]$Machine.machineId } else { '' })
 
-    $blob = Get-RemoteBranchBlob -RepoPath $repoPath -Branch $branch -PathInRepo $script:CQK_BACKOFF_MARKER_PATH
+    $marker = if ($Agy) { 'coordination/agy-backoff.json' } else { $script:CQK_BACKOFF_MARKER_PATH }
+    $blob = Get-RemoteBranchBlob -RepoPath $repoPath -Branch $branch -PathInRepo $marker
     if (-not $blob.ok) { return @{ ok = $false; reason = 'unreachable'; retryable = $true } }
 
     # The marker is an absolute deadline, so a later one already on the branch
@@ -115,7 +117,7 @@ function Resolve-GlobalBackoffWrite {
         sourceOwnerId = $machineId
         setAt         = Get-IsoTimestamp
     }
-    $push = Push-GlobalBackoffRecord -RepoPath $repoPath -Branch $branch -PathInRepo $script:CQK_BACKOFF_MARKER_PATH `
+    $push = Push-GlobalBackoffRecord -RepoPath $repoPath -Branch $branch -PathInRepo $marker `
         -Json (ConvertTo-Json -InputObject $record -Depth 6) -ParentCommit $blob.commit `
         -Reason $Reason -MachineId $machineId -KeeperRoot $KeeperRoot
     return @{ ok = [bool]$push.ok; reason = [string]$push.reason
@@ -126,7 +128,7 @@ function Get-GlobalBackoff {
     # Returns @{ reachable; active; until; reason; sourceOwnerId }.
     # Without coordination there is no cluster state: report reachable with
     # active=$false (callers fall back to their local backoff).
-    param([hashtable]$Config, [string]$KeeperRoot, [DateTime]$Now = (Get-Date))
+    param([hashtable]$Config, [string]$KeeperRoot, [DateTime]$Now = (Get-Date), [switch]$Agy)
     $out = @{ reachable = $false; active = $false; until = $null; reason = $null; sourceOwnerId = $null }
     if (-not (Test-CoordinationEnabled $Config)) {
         $out.reachable = $true
@@ -135,7 +137,8 @@ function Get-GlobalBackoff {
     }
     if (-not (Test-GitAvailable)) { $out.reason = 'git-unavailable'; return $out }
     $coord = Get-CoordinationConfig $Config
-    $blob = Get-RemoteBranchBlob -RepoPath ([System.IO.Path]::GetFullPath($coord.repoPath)) -Branch $coord.branch -PathInRepo $script:CQK_BACKOFF_MARKER_PATH
+    $marker = if ($Agy) { 'coordination/agy-backoff.json' } else { $script:CQK_BACKOFF_MARKER_PATH }
+    $blob = Get-RemoteBranchBlob -RepoPath ([System.IO.Path]::GetFullPath($coord.repoPath)) -Branch $coord.branch -PathInRepo $marker
     if (-not $blob.ok) { $out.reason = 'unreachable'; return $out }
     $out.reachable = $true
     $record = Get-GlobalBackoffRecord -Blob $blob
@@ -160,21 +163,22 @@ function Set-GlobalBackoff {
         [int]$Minutes,
         [string]$Reason,
         [hashtable]$Machine,
-        [string]$UntilIso = ''
+        [string]$UntilIso = '',
+        [switch]$Agy
     )
     if (-not (Test-CoordinationEnabled $Config)) {
         # No fleet to notify, and no point retrying forever.
-        Clear-PendingGlobalBackoff -Root $KeeperRoot
+        Clear-PendingGlobalBackoff -Root $KeeperRoot -Agy:$Agy
         return @{ ok = $false; reason = 'disabled' }
     }
     if (-not $UntilIso) { $UntilIso = (Get-Date).AddMinutes($Minutes).ToString('yyyy-MM-ddTHH:mm:sszzz') }
 
-    $res = Resolve-GlobalBackoffWrite -Config $Config -KeeperRoot $KeeperRoot -Reason $Reason `
+    $res = Resolve-GlobalBackoffWrite -Config $Config -Agy:$Agy -KeeperRoot $KeeperRoot -Reason $Reason `
         -UntilIso $UntilIso -Machine $Machine -AllowPush ((Test-GitAvailable) -eq $true)
     if ($res.ok) {
-        Clear-PendingGlobalBackoff -Root $KeeperRoot
+        Clear-PendingGlobalBackoff -Root $KeeperRoot -Agy:$Agy
     } elseif ($res.retryable) {
-        Write-PendingGlobalBackoff -Root $KeeperRoot -Minutes $Minutes -Reason $Reason -UntilIso $UntilIso
+        Write-PendingGlobalBackoff -Root $KeeperRoot -Agy:$Agy -Minutes $Minutes -Reason $Reason -UntilIso $UntilIso
     }
     return @{ ok = [bool]$res.ok; reason = [string]$res.reason }
 }
@@ -183,12 +187,12 @@ function Write-PendingGlobalBackoff {
     # Keep the most demanding deadline: downgrading a longer queued window to a
     # shorter one would under-protect the fleet.
     # Returns $true when the queue was (re)written.
-    param([string]$Root, [int]$Minutes, [string]$Reason, [string]$UntilIso)
-    $existing = Get-PendingGlobalBackoff -Root $Root
+    param([string]$Root, [int]$Minutes, [string]$Reason, [string]$UntilIso, [switch]$Agy)
+    $existing = Get-PendingGlobalBackoff -Root $Root -Agy:$Agy
     if ($existing -and (Convert-BackoffUntilToTime ([string]$existing.until)) -gt (Convert-BackoffUntilToTime $UntilIso)) {
         return $false
     }
-    Set-PendingGlobalBackoff -Root $Root -Minutes $Minutes -Reason $Reason -UntilIso $UntilIso
+    Set-PendingGlobalBackoff -Root $Root -Agy:$Agy -Minutes $Minutes -Reason $Reason -UntilIso $UntilIso
     return $true
 }
 
@@ -200,36 +204,36 @@ function Sync-PendingGlobalBackoff {
     # The queued `until` is an absolute deadline and is preserved verbatim -
     # retrying a write must not lengthen the backoff the failure cost us.
     # Returns @{ attempted; ok; reason; pendingCleared }.
-    param([hashtable]$Config, [string]$KeeperRoot, [hashtable]$Machine)
-    $pending = Get-PendingGlobalBackoff -Root $KeeperRoot
+    param([hashtable]$Config, [string]$KeeperRoot, [hashtable]$Machine, [switch]$Agy)
+    $pending = Get-PendingGlobalBackoff -Root $KeeperRoot -Agy:$Agy
     if (-not $pending) { return @{ attempted = $false; ok = $true; reason = 'none'; pendingCleared = $false } }
     if (-not (Test-CoordinationEnabled $Config)) {
-        Clear-PendingGlobalBackoff -Root $KeeperRoot
+        Clear-PendingGlobalBackoff -Root $KeeperRoot -Agy:$Agy
         return @{ attempted = $false; ok = $true; reason = 'disabled'; pendingCleared = $true }
     }
     if ((Convert-BackoffUntilToTime ([string]$pending.until)) -le (Get-Date)) {
         # The window it described has passed; pushing it now would put the fleet
         # under a backoff that no longer applies.
-        Clear-PendingGlobalBackoff -Root $KeeperRoot
+        Clear-PendingGlobalBackoff -Root $KeeperRoot -Agy:$Agy
         return @{ attempted = $false; ok = $true; reason = 'expired'; pendingCleared = $true }
     }
 
     $minutes = [int]$pending.minutes
     $reason = [string]$pending.reason
     $until = [string]$pending.until
-    $res = Resolve-GlobalBackoffWrite -Config $Config -KeeperRoot $KeeperRoot -Reason $reason `
+    $res = Resolve-GlobalBackoffWrite -Config $Config -Agy:$Agy -KeeperRoot $KeeperRoot -Reason $reason `
         -UntilIso $until -Machine $Machine -AllowPush ((Test-GitAvailable) -eq $true)
     if ($res.ok) {
-        Clear-PendingGlobalBackoff -Root $KeeperRoot
+        Clear-PendingGlobalBackoff -Root $KeeperRoot -Agy:$Agy
         return @{ attempted = $true; ok = $true; reason = [string]$res.reason; pendingCleared = $true }
     }
     if (-not $res.retryable) {
         # Retrying cannot fix this (e.g. the binding was revoked) - drop the queue.
-        Clear-PendingGlobalBackoff -Root $KeeperRoot
+        Clear-PendingGlobalBackoff -Root $KeeperRoot -Agy:$Agy
         return @{ attempted = $true; ok = $false; reason = [string]$res.reason; pendingCleared = $true }
     }
     # Failed again for a transient reason: rewrite the ORIGINAL record, since the
     # fetch inside Resolve may have seen a peer's marker.
-    Set-PendingGlobalBackoff -Root $KeeperRoot -Minutes $minutes -Reason $reason -UntilIso $until
+    Set-PendingGlobalBackoff -Root $KeeperRoot -Agy:$Agy -Minutes $minutes -Reason $reason -UntilIso $until
     return @{ attempted = $true; ok = $false; reason = [string]$res.reason; pendingCleared = $false }
 }

@@ -5,6 +5,7 @@
 用户级 Codex（ChatGPT 套餐）额度监控与多机互斥工具。
 
 - 按固定周期通过官方 `codex app-server` 读取额度。
+- 可选接入 Google Antigravity CLI，经代理查询分组额度，并独立开启每日定时任务。见 [AGY 配置](codex-quota-keeper/README.md#agy)。
 - 可使用专用 Private Git 仓库，让多台电脑由一个 Leader 执行。
 - 本地保存额度和事件日志，可选同步净化后的历史记录。
 

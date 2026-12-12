@@ -310,9 +310,12 @@ function Get-DistributedAnchorEventState {
     if (-not $blob.ok) { $out.reason = 'unreachable'; return $out }
     $out.reachable = $true
     $out.commit = $blob.commit
-    if ($blob.reason -eq 'ok' -and $blob.content) {
+    if ($blob.reason -eq 'ok') {
+        # Even an unreadable existing record may represent a completed call.
+        $out.exists = $true
         $rec = ConvertFrom-JsonSafe $blob.content
-        if ($rec -is [hashtable]) { $out.exists = $true; $out.record = $rec }
+        if ($rec -is [hashtable]) { $out.record = $rec }
+        else { $out.reachable = $false; $out.reason = 'invalid-claim' }
     }
     return $out
 }
@@ -324,16 +327,24 @@ function Push-DistributedAnchorEventState {
         [string]$KeeperRoot,
         [string]$EventId,
         [hashtable]$Record,
-        [hashtable]$Machine
+        [hashtable]$Machine,
+        [string]$ExpectedParent
     )
     $coord = Get-CoordinationConfig $Config
     $repoPath = [System.IO.Path]::GetFullPath($coord.repoPath)
     $binding = Test-LogRepoBinding -RepoPath $repoPath -KeeperRoot $KeeperRoot -Branch $coord.branch
     if ($binding) { return @{ ok = $false; reason = "binding: $binding" } }
-    $blob = Get-RemoteBranchBlob -RepoPath $repoPath -Branch $coord.branch -PathInRepo (Get-AnchorEventCoordPath $EventId)
-    if (-not $blob.ok) { return @{ ok = $false; reason = 'unreachable' } }
-    $parent = $null
-    if ($blob.commit) { $parent = $blob.commit }
+    # Create only against the snapshot where the event was absent. Fetching
+    # again and adopting a newer parent could overwrite a competing claim.
+    $parent = $ExpectedParent
+    if ($Record.state -ne 'CLAIMED') {
+        $current = Get-DistributedAnchorEventState -Config $Config -KeeperRoot $KeeperRoot -EventId $EventId
+        if (-not $current.reachable -or $current.record.state -ne 'CLAIMED' -or
+            $current.record.ownerId -ne $Machine.machineId) {
+            return @{ ok = $false; reason = 'claim no longer owned' }
+        }
+        $parent = $current.commit
+    }
     $push = Push-RepoBlobs -RepoPath $repoPath -Branch $coord.branch `
         -Blobs @{ (Get-AnchorEventCoordPath $EventId) = (ConvertTo-Json -InputObject $Record -Depth 6) } `
         -ParentCommit $parent -CommitMessage "anchor: $($Record.state) $EventId" `
@@ -362,7 +373,7 @@ function Claim-DistributedAnchorEvent {
     }
     $record = New-AnchorClaimRecord -EventId $EventId -State 'CLAIMED' `
         -OwnerId ([string]$Machine.machineId) -ClaimMinutes $ClaimMinutes
-    $push = Push-DistributedAnchorEventState -Config $Config -KeeperRoot $KeeperRoot -EventId $EventId -Record $record -Machine $Machine
+    $push = Push-DistributedAnchorEventState -Config $Config -KeeperRoot $KeeperRoot -EventId $EventId -Record $record -Machine $Machine -ExpectedParent $state.commit
     if (-not $push.ok) { return @{ ok = $false; reason = "claim push rejected ($($push.reason)); claim outcome not confirmed" } }
     return @{ ok = $true; reason = $null }
 }

@@ -43,7 +43,7 @@ $script:CQK_GIT_SYNC_BUDGET_SECONDS = 240
 # what must stay free between the end of one run and the next trigger.
 $script:CQK_MIN_TASK_LIMIT_MINUTES = 10
 $script:CQK_TASK_LIMIT_POLL_MARGIN_MINUTES = 2
-$script:CQK_VERSION = '0.9.3-beta'
+$script:CQK_VERSION = '0.10.0-beta'
 
 function Get-KeeperScriptDir {
     return $script:CqkCommonDir
@@ -65,7 +65,11 @@ function Get-StatePath    { param([string]$Root) Join-Path (Get-RuntimeDir $Root
 function Get-MachinePath  { param([string]$Root) Join-Path (Get-RuntimeDir $Root) 'machine.json' }
 function Get-BackoffPath  { param([string]$Root) Join-Path (Get-RuntimeDir $Root) 'backoff.json' }
 # CQK-024: durable queue for a cluster backoff marker whose remote write failed.
-function Get-PendingGlobalBackoffPath { param([string]$Root) Join-Path (Get-RuntimeDir $Root) 'pending-global-backoff.json' }
+function Get-PendingGlobalBackoffPath {
+    param([string]$Root, [switch]$Agy)
+    $name = if ($Agy) { 'agy-pending-global-backoff.json' } else { 'pending-global-backoff.json' }
+    Join-Path (Get-RuntimeDir $Root) $name
+}
 # CQK-023: LOCAL_ONLY durable anchor claims. Without a coordination repo there is
 # no Git CAS, so the at-most-once marker lives here instead.
 function Get-AnchorClaimsDir  { param([string]$Root) Join-Path (Get-RuntimeDir $Root) 'anchor-claims' }
@@ -454,6 +458,21 @@ function Test-AutoAnchorArmed {
     return ([string]$Config.mode -eq 'AutoAnchor') -and (Test-AutoAnchorEnabled $Config)
 }
 
+function Test-AgyArmed {
+    param([hashtable]$Config)
+    return ($Config.mode -eq 'AutoAnchor' -and $Config.agy.enabled -is [bool] -and $Config.agy.enabled -and
+        $Config.agy.autoAnchor.enabled -is [bool] -and $Config.agy.autoAnchor.enabled)
+}
+
+function Get-AgyProxy {
+    param([hashtable]$Config)
+    $url = [string]$Config.agy.proxy
+    if (-not $url) { $url = (Get-ProxyConfig $Config).url }
+    $uri = $null
+    if ([uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) -and $uri.Host -and
+        $uri.Scheme -in @('http','https','socks5','socks5h') -and $uri.Port -gt 0) { return $url }
+}
+
 function Get-ProxyConfig {
     # codex.proxy = '' (off) or an http/https/socks5 proxy URL handed to the codex
     # child process as HTTP_PROXY/HTTPS_PROXY/ALL_PROXY (CQK-020 proxy support).
@@ -563,6 +582,10 @@ function Get-CodexTickBudgetSeconds {
     param([hashtable]$Config)
     $read = Get-CodexAttemptBudgetSeconds $Config
     $seconds = $read.seconds
+    if ($Config.agy.enabled) {
+        $seconds += 30
+        if (Test-AgyArmed $Config) { $seconds += 90 } # prompt and verification
+    }
     if (Test-AutoAnchorArmed $Config) {
         $seconds += (Get-CodexProfileBudgetSeconds $Config).seconds
         $seconds += (Get-AnchorExecBudgetSeconds $Config) + $read.seconds
@@ -721,6 +744,17 @@ function Get-DefaultConfig {
         logging = @{
             retentionDays = 90
             includeMachineLabel = $false   # privacy default: labels stay local unless opted in
+        }
+        agy = @{
+            enabled = $false
+            proxy = ''
+            autoAnchor = @{
+                enabled = $false
+                schedule = @()
+                maxCallsPerDay = 1
+                prompt = ''
+                model = ''
+            }
         }
         codex = @{
             command = 'auto'
@@ -914,6 +948,33 @@ function Test-ConfigShape {
             }
         }
     }
+    $agy = $Config.agy
+    if ($agy -and ($agy.enabled -isnot [bool] -or $agy.autoAnchor.enabled -isnot [bool])) {
+        $issues += 'agy.enabled and agy.autoAnchor.enabled must be booleans'
+    }
+    if ($agy.enabled -and -not (Get-AgyProxy $Config)) {
+        $issues += 'agy requires a valid agy.proxy or codex.proxy (no direct fallback)'
+    }
+    if ($agy.enabled -and $agy.autoAnchor.enabled) {
+        $a = $agy.autoAnchor
+        if (-not (Test-AgyArmed $Config)) { $issues += 'agy.autoAnchor requires agy.enabled and AutoAnchor mode' }
+        if ($a.prompt -isnot [string] -or [string]::IsNullOrWhiteSpace($a.prompt) -or $a.prompt -match '^\s*[-/]|[\x00-\x1f]' -or $a.prompt.Length -gt 2000) {
+            $issues += 'agy.autoAnchor.prompt must be a plain single-line task (1-2000 characters)'
+        }
+        if ($a.model -isnot [string] -or ($a.model -and $a.model -notmatch '^[a-z0-9][a-z0-9 ._-]{0,99}$')) {
+            $issues += 'invalid agy.autoAnchor.model'
+        }
+        if ($a.maxCallsPerDay -isnot [int] -and $a.maxCallsPerDay -isnot [long] -or
+            $a.maxCallsPerDay -lt 1 -or $a.schedule -isnot [array] -or $a.schedule.Count -lt 1 -or
+            $a.schedule.Count -gt $a.maxCallsPerDay -or @($a.schedule | Sort-Object -Unique).Count -ne $a.schedule.Count) {
+            $issues += 'agy.autoAnchor.schedule requires 1 to maxCallsPerDay unique times'
+        }
+        foreach ($slot in $a.schedule) {
+            if ($slot -isnot [string] -or $slot -notmatch '^([01][0-9]|2[0-3]):[0-5][0-9]$') {
+                $issues += 'agy.autoAnchor.schedule must contain HH:mm times'
+            }
+        }
+    }
     if ([int]$Config.logging.retentionDays -lt 1) {
         $issues += 'logging.retentionDays must be >= 1'
     }
@@ -1032,8 +1093,8 @@ function Test-InBackoff {
 # window (which is exactly when the marker matters most).
 
 function Get-PendingGlobalBackoff {
-    param([string]$Root)
-    $rec = Read-JsonFile (Get-PendingGlobalBackoffPath $Root)
+    param([string]$Root, [switch]$Agy)
+    $rec = Read-JsonFile (Get-PendingGlobalBackoffPath $Root -Agy:$Agy)
     if ($null -eq $rec -or $rec -isnot [hashtable]) { return $null }
     # ConvertTo-IsoString, not [string]: PS7's ConvertFrom-Json parses the stored
     # timestamp into a DateTime, and a plain cast would re-emit it in locale format.
@@ -1048,9 +1109,9 @@ function Get-PendingGlobalBackoff {
 }
 
 function Set-PendingGlobalBackoff {
-    param([string]$Root, [int]$Minutes, [string]$Reason, [string]$UntilIso = '')
+    param([string]$Root, [int]$Minutes, [string]$Reason, [string]$UntilIso = '', [switch]$Agy)
     if (-not $UntilIso) { $UntilIso = (Get-Date).AddMinutes($Minutes).ToString('yyyy-MM-ddTHH:mm:sszzz') }
-    Write-JsonFileAtomic (Get-PendingGlobalBackoffPath $Root) @{
+    Write-JsonFileAtomic (Get-PendingGlobalBackoffPath $Root -Agy:$Agy) @{
         schema  = 1
         minutes = $Minutes
         reason  = $Reason
@@ -1060,8 +1121,8 @@ function Set-PendingGlobalBackoff {
 }
 
 function Clear-PendingGlobalBackoff {
-    param([string]$Root)
-    $path = Get-PendingGlobalBackoffPath $Root
+    param([string]$Root, [switch]$Agy)
+    $path = Get-PendingGlobalBackoffPath $Root -Agy:$Agy
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
 }
 

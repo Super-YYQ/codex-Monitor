@@ -71,6 +71,8 @@ $script:CqkStatusFindingCatalog = @{
     LAST_ERROR_RECENT           = @{ severity = 'WARNING'; title = '最近错误记录'; action = '当前状态已恢复时无需手动处理，历史错误保留供排查'; titleEn = 'most recent error record'; actionEn = 'no manual repair is needed when the current status has recovered; the historical error is retained for diagnosis' }
     GIT_UNREACHABLE             = @{ severity = 'WARNING'; title = '日志仓库不可达'; action = '检查网络与 Git 凭证；本地日志仍会正常写入'; titleEn = 'log repository unreachable'; actionEn = 'check the network and Git credentials; local logs are still written' }
 
+    AGY_UNAVAILABLE             = @{ severity = 'WARNING'; title = 'AGY 额度暂不可用'; action = '检查 AGY 登录状态和代理配置，面板保留最近一次成功读取的额度。'; titleEn = 'AGY quota unavailable'; actionEn = 'Check AGY authentication and proxy settings. Quota values are from the last successful read.' }
+
     # ---- INFO: how it is running, not whether it is broken ---------------------
     LOCAL_ONLY                  = @{ severity = 'INFO'; title = '单机模式'; action = '单台电脑使用正常；多台电脑同时运行需启用 Git 协调'; titleEn = 'single-machine mode (LOCAL_ONLY)'; actionEn = 'normal for one machine; enable Git coordination for several' }
     AUTOANCHOR_ENABLED          = @{ severity = 'INFO'; title = '自动锚定已开启（实验功能）'; action = '该功能会主动调用 Codex 模型并消耗额度'; titleEn = 'auto-anchoring is ON (experimental)'; actionEn = 'this calls the Codex model on its own and consumes quota' }
@@ -750,6 +752,12 @@ function Get-StatusAssessment {
         # not a fault (§16.5).
         Add-StatusFinding -Assessment $a -Code 'AUTOANCHOR_OFF' -Severity 'INFO' `
             -Detail "daily cap $([int]$anchorCfg.maxPerDay); today $anchorToday" -Now $Now
+    }
+
+    $agyError = & $gv 'agy.liveError'
+    if (!$agyError) { $agyError = & $gv 'agy.errorKind' }
+    if ($agyError) {
+        Add-StatusFinding -Assessment $a -Code 'AGY_UNAVAILABLE' -Detail $agyError -Now $Now
     }
 
     # ---- runner process ----------------------------------------------------

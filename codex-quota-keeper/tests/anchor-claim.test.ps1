@@ -563,6 +563,18 @@ try {
         [System.IO.File]::WriteAllText($markerPath, $origMarker, (New-Object System.Text.UTF8Encoding($false)))
         $lAfter = Get-DistributedAnchorEventState -Config $cfgDist -KeeperRoot $rootA -EventId $evL
         Assert-Equal 'CLAIMED' $lAfter.record.state 'a failed terminal write leaves CLAIMED (never retried)'
+        $peer = @{ machineId = 'PEER-C' }
+        $lost = Complete-AnchorClaim -Config $cfgDist -KeeperRoot $rootA -EventId $evL -Machine $peer
+        Assert-False $lost.ok 'a peer cannot complete a claim owned by another machine'
+        $raceId = Get-Sha256Hex 'competing distributed create'
+        $before = Get-DistributedAnchorEventState -Config $cfgDist -KeeperRoot $rootA -EventId $raceId
+        $winner = Claim-AnchorClaim -Config $cfgDist -KeeperRoot $rootA -EventId $raceId -Machine $machine -ClaimMinutes 5
+        Assert-True $winner.ok 'first writer claims event after peer observed absence'
+        $other = New-AnchorClaimRecord -EventId $raceId -OwnerId $peer.machineId -State 'CLAIMED' -ClaimMinutes 5
+        $race = Push-DistributedAnchorEventState -Config $cfgDist -KeeperRoot $rootA -EventId $raceId -Machine $peer -Record $other -ExpectedParent $before.commit
+        Assert-False $race.ok 'a stale absence check cannot overwrite the first claim'
+        $after = Get-DistributedAnchorEventState -Config $cfgDist -KeeperRoot $rootA -EventId $raceId
+        Assert-Equal $machine.machineId $after.record.ownerId 'winner still owns the distributed claim'
         $lRecKeys = @($lAfter.record.Keys | Sort-Object)
         $lExpected = @('claimExpiresAt', 'completedAt', 'eventId', 'ownerId', 'result', 'schema', 'claimedAt', 'state') | Sort-Object
         Assert-Equal ($lExpected -join ',') ($lRecKeys -join ',') 'distributed record carries the same eight keys as the local one'
