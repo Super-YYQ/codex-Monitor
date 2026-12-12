@@ -55,6 +55,23 @@ function Write-RunnerLog {
         -LoggingConfig $script:CqkLogging -Diagnostics $Diagnostics -Context $script:CqkRunContext -EventDetails $EventDetails
 }
 
+function Invoke-RunnerAgy {
+    param($Election)
+    # Codex-only recovery, expiry and apply runs must never send AGY prompts.
+    if (!$cfg.agy.enabled -or $ReadOnlyRetry -or $FromAlarm -or $ForceAnchor -or $ScheduleRecovery) { return }
+    try {
+        . (Join-Path $scriptDir 'agy.ps1')
+        $result = Invoke-AgyTick -Config $cfg -KeeperRoot $KeeperRoot -Machine $script:CqkMachine -Election $Election
+        if ($result) {
+            $level = if ($result -in @('READ','SENT','BACKOFF','ALREADY_CLAIMED','DAILY_LIMIT','QUOTA_EMPTY')) { 'INFO' } else { 'WARN' }
+            Write-RunnerLog -Event "AGY_$result" -Level $level
+        }
+    } catch {
+        # No raw CLI data, command lines or proxy settings in diagnostics.
+        Write-RunnerLog -Event 'AGY_ERROR' -Level 'WARN' -ErrorKind 'INTERNAL_ERROR'
+    }
+}
+
 function Update-RunnerQuotaRead {
     param([hashtable]$Read, [hashtable]$State)
     $readEvents = Get-StateEvents -Previous $State -Current $Read -Now (Get-Date)
@@ -117,6 +134,9 @@ try {
     $pf = Invoke-Preflight -Config $cfg -KeeperRoot $KeeperRoot
     if (-not $pf.ok) {
         Write-RunnerLog -Event 'PREFLIGHT_FAILED' -Level 'ERROR' -ErrorText ($pf.issues -join '; ')
+        if ($cfg.agy.enabled -and !$pf.codexPath -and $pf.issues.Count -eq 1) {
+            Invoke-RunnerAgy (Invoke-LeaderElection -Config $cfg -KeeperRoot $KeeperRoot -Machine $script:CqkMachine)
+        }
         $script:CqkExitCode = 1
         exit 1
     }
@@ -161,6 +181,7 @@ try {
         # Coordination may be unreachable during backoff; that is a safe local
         # only state - the runner simply stops writing remotely.
         Write-RunnerLog -Event 'BACKOFF_SKIP' -ErrorText "until $($backoff.until.ToString('yyyy-MM-ddTHH:mm:sszzz')) ($($backoff.reason))"
+        Invoke-RunnerAgy $election
         exit 0
     }
 
@@ -196,6 +217,7 @@ try {
             $state.heartbeat = @{ ts = (Get-IsoTimestamp); role = 'BACKOFF' }
             Save-KeeperState -Root $KeeperRoot -State $state
             Write-RunnerLog -Event 'GLOBAL_BACKOFF_SKIP' -ErrorText "until $($gb.until.ToString('yyyy-MM-ddTHH:mm:sszzz')) ($($gb.reason), set by $($gb.sourceOwnerId))"
+            if ($election.remoteReachable) { Invoke-RunnerAgy $renewed } else { Invoke-RunnerAgy $election }
             exit 0
         }
     }
@@ -356,6 +378,7 @@ try {
         Write-RunnerLog -Event 'RETENTION_FAILED' -Level 'ERROR' -ErrorText $_.Exception.Message
     }
 
+    Invoke-RunnerAgy $election
     $script:CqkRunContext.durationMs = [long]$runClock.Elapsed.TotalMilliseconds
     $script:CqkRunContext.stale = [bool]$state.stale
     if ($read.ok) {

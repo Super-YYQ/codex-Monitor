@@ -106,6 +106,21 @@ pwsh scripts/status.ps1 -Detailed
 若旧版弹出 Windows Script Host `80070002`，覆盖新版程序后运行 `apply-config.cmd` 重新生成启动器。
 这一步会遵守 `codex.autoAnchor.anchorOnApply`；设为 `true` 时会立即请求强制锚定。
 
+<a id="agy"></a>
+## Google Antigravity（AGY，可选）
+
+使用已登录 Google 账号的官方 `agy.exe` 1.5.22 或更高版本。先确认同一 Windows 用户可以使用 [agy usage --json](https://antigravity.google/docs/cli/commands/usage/)。Gemini API Key 登录不支持这个额度接口。
+
+旧配置保持原有行为。可从 `config.example.jsonc` 复制整个 `agy` 节点到 `config.json` 顶层，与 `codex` 同级。每次修改后运行 `apply-config.cmd`。
+
+1. 将 `agy.enabled` 设为 `true` 开启只读监控。查询和发送都要求代理，`agy.proxy` 为空时继承 `codex.proxy`。AGY 子进程通过 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 使用代理，失败不直连。Codex 原有的代理回退策略保持不变。
+2. 运行 `status.cmd -Live` 做只读检查。普通 `status.cmd` 展示本地缓存，包括各组剩余额度、重置时间和最近一次发送结果。未使用窗口可能没有重置时间。AGY 状态保存在 `runtime/agy.json`，事件写入本地日志，不同步消息内容、回复或代理地址。
+3. 需要定时发送时，设置顶层 `mode` 为 `AutoAnchor`、`agy.autoAnchor.enabled` 为 `true`，填写单行 `prompt` 及本地时间 `schedule`，例如 `["09:00"]`。每天的时间点数不能超过 `maxCallsPerDay`，默认上限为 1。可指定 `model`，留空使用 CLI 默认模型。关闭 `agy.autoAnchor.enabled` 保留监控，关闭 `agy.enabled` 停止全部 AGY 调用。
+
+AGY 复用轮询任务、机器选举和防重复记录，独立处理授权失败和限流。多机请保持时区及配置一致。错过定时时间后，仅在当天一个轮询间隔内补发最近的时间点。任何返回的额度窗口耗尽、查询失败或无法确认多机互斥时暂停发送。已尝试的时间点即便超时也不重发。Codex 的到期闹钟、只读重试和应用配置时的强制调用均不触发 AGY。
+
+定时任务通过官方 [非交互模式](https://antigravity.google/docs/cli/headless/) 执行，会消耗额度。工具请求关闭额外积分消费，限制文件、命令、联网和 MCP 工具，不保存回复。提示词会作为进程参数传递，请勿包含敏感信息。使用时请遵守 [Antigravity 条款](https://antigravity.google/terms/)。定时发送不能保证改变额度刷新时间。
+
 ## 按场景了解触发规则
 
 [运行场景详解](docs/scenarios.md) 用具体日期、时间和额度数值说明程序行为。

@@ -74,6 +74,21 @@
     // "includeMachineLabel": false,
   },
 
+  // ---- Google Antigravity CLI 1.5.22+（可选）------------------------------
+  // enabled 仅开启查询。必须配置代理，proxy 留空继承 codex.proxy，失败不直连。
+  "agy": {
+    "enabled": false,
+    "proxy": "",
+    "autoAnchor": {
+      // 还需要顶层 mode 为 AutoAnchor。每日按本机时间执行，使用单行、无敏感信息的任务。
+      "enabled": false,
+      "schedule": ["09:00"],
+      "maxCallsPerDay": 1,
+      "prompt": "给出一条 PowerShell 代码审查建议，附一个简短的例子。",
+      "model": ""
+    }
+  },
+
   // ---- Codex 与 AutoAnchor -------------------------------------------------
   "codex": {
     // codex 可执行文件；auto = 自动探测（已兼容 exe/ps1/cmd/bat / npm codex.cmd）

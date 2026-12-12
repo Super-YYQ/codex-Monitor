@@ -110,7 +110,8 @@ function New-KeeperTaskParameters {
     # misses a daily trigger.
     $scheduleSlots = @()
     if (Test-AutoAnchorArmed $Config) { $scheduleSlots = @((Get-AutoAnchorConfig $Config).schedule) }
-    foreach ($slot in $scheduleSlots) {
+    if (Test-AgyArmed $Config) { $scheduleSlots += @($Config.agy.autoAnchor.schedule) }
+    foreach ($slot in ($scheduleSlots | Sort-Object -Unique)) {
         $slotTime = [datetime]::MinValue
         if ([datetime]::TryParseExact([string]$slot, 'HH:mm', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$slotTime)) {
             $triggers += New-ScheduledTaskTrigger -Daily -At $slotTime
@@ -143,7 +144,9 @@ function New-KeeperTaskParameters {
         # task actually does. Hardcoding "MonitorOnly" told AutoAnchor users their
         # task was read-only polling, which is the one thing the experimental
         # anchoring mode is not.
-        Description = Get-KeeperTaskDescription -Config $Config
+        Description = (Get-KeeperTaskDescription -Config $Config) + $(if ($Config.agy.enabled) {
+            if (Test-AgyArmed $Config) { ' AGY: quota polling and scheduled prompts.' } else { ' AGY: read-only quota polling.' }
+        })
     }
 }
 

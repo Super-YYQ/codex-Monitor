@@ -104,6 +104,13 @@ function Get-KeeperStatus {
     $status.configOk = (@($loaded.issues).Count -eq 0)
     $status.mode = [string]$cfg.mode
     $status.autoAnchor = Test-AutoAnchorArmed $cfg
+    if ($cfg.agy.enabled -and $status.configOk) {
+        try {
+            . (Join-Path $script:CqkStatusDir 'global-backoff.ps1')
+            . (Join-Path $script:CqkStatusDir 'agy.ps1')
+            $status.agy = Get-AgyStatus -Config $cfg -KeeperRoot $KeeperRoot -Live:$Live
+        } catch { $status.agy = @{ errorKind = 'INTERNAL_ERROR' } }
+    }
     $status.pollIntervalMinutes = (Get-PollConfig $cfg).intervalMinutes
 
     $machine = Read-JsonFile (Get-MachinePath $KeeperRoot)

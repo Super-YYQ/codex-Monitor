@@ -54,6 +54,11 @@ try {
     Assert-True $gb1.active 'global backoff active'
     Assert-Equal '429' $gb1.reason 'reason surfaced'
     Assert-Equal 'GB-MACHINE-01' $gb1.sourceOwnerId 'source owner surfaced'
+    Assert-False (Get-GlobalBackoff -Config $cfg -KeeperRoot $keeperRoot -Agy).active 'Codex marker leaves AGY enabled'
+    $agySet = Set-GlobalBackoff -Config $cfg -KeeperRoot $keeperRoot -Minutes 120 -Reason 'AUTH_ERROR' -Machine $machine -Agy
+    Assert-True $agySet.ok 'AGY global backoff pushed'
+    Assert-Equal 'AUTH_ERROR' (Get-GlobalBackoff -Config $cfg -KeeperRoot $keeperRoot -Agy).reason 'AGY marker is readable'
+    Assert-Equal '429' (Get-GlobalBackoff -Config $cfg -KeeperRoot $keeperRoot).reason 'AGY marker preserves Codex backoff'
 
     # expired record -> inactive
     $coord = Get-CoordinationConfig $cfg

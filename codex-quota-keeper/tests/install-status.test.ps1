@@ -46,6 +46,14 @@ try {
     $cfg15 = New-Cfg 15
     $tp = New-KeeperTaskParameters -Config $cfg15 -KeeperRoot $keeperRoot -ConfigFile $cfgFile
     Assert-Equal $taskName $tp.TaskName 'task name from config'
+    $dual = Get-DefaultConfig
+    $dual.mode = 'AutoAnchor'
+    $dual.agy.enabled = $dual.agy.autoAnchor.enabled = $dual.codex.autoAnchor.enabled = $true
+    $dual.agy.autoAnchor.schedule = @('08:00','09:00')
+    $dual.codex.autoAnchor.schedule = @('09:00')
+    $dualTasks = New-KeeperTaskParameters -Config $dual -KeeperRoot $keeperRoot -ConfigFile $cfgFile
+    Assert-Equal ($tp.Trigger.Count + 2) $dualTasks.Trigger.Count 'shared daily wakeup is registered once for both providers'
+    Assert-True ($dualTasks.Description -match 'AGY.*scheduled prompts') 'task description discloses scheduled AGY prompts'
     Assert-True ("$($tp.Action.Execute)" -match 'wscript') 'action launches via wscript (windowless host, no console flash)'
     Assert-True ("$($tp.Action.Arguments)" -match 'hidden-launch\.vbs') 'action points at the generated hidden-launch.vbs'
     $vbsContent = [System.IO.File]::ReadAllText((Join-Path $keeperRoot 'runtime\hidden-launch.vbs'))
