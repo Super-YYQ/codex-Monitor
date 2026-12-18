@@ -683,6 +683,53 @@ Assert-True ("$($spec.exe)" -match 'pwsh') 'PATH resolution recursed to exe'
 
 Assert-Null (Resolve-ExecutableLaunchSpec -Executable 'no-such-exe-xyz-abc') 'unknown command returns null'
 
+Start-TestGroup 'launcher: Find-CommandInExpandedPath and unexpanded PATH fallbacks'
+
+$expandWs = New-TestWorkspace
+$savedPath = $env:Path
+$savedAppData = $env:APPDATA
+try {
+    $binDir = Join-Path $expandWs 'bin'
+    $emptyAppData = Join-Path $expandWs 'appdata'
+    $null = New-Item -ItemType Directory -Path $binDir -Force
+    $null = New-Item -ItemType Directory -Path $emptyAppData -Force
+    $null = New-Item -ItemType Directory -Path (Join-Path $binDir 'dir-as-file.exe') -Force
+    $toolExe = [System.IO.Path]::GetFullPath((Join-Path $binDir 'tool.exe'))
+    $demoCmd = [System.IO.Path]::GetFullPath((Join-Path $binDir 'demo.cmd'))
+    $codexCmd = [System.IO.Path]::GetFullPath((Join-Path $binDir 'codex.cmd'))
+    [System.IO.File]::WriteAllText($toolExe, '')
+    [System.IO.File]::WriteAllText($demoCmd, "@echo off`r`n")
+    [System.IO.File]::WriteAllText($codexCmd, "@echo off`r`n")
+
+    $env:CQK_TEST_EXPAND_DIR = $expandWs
+    $env:APPDATA = $emptyAppData
+
+    Assert-Equal $toolExe (Find-CommandInExpandedPath -Name 'tool.exe' -PathValue '%CQK_TEST_EXPAND_DIR%\bin') 'resolves exe from unexpanded PATH entry'
+    Assert-Equal $toolExe (Find-CommandInExpandedPath -Name 'tool.exe' -PathValue '"%CQK_TEST_EXPAND_DIR%\bin"') 'resolves exe from quoted unexpanded PATH entry'
+    Assert-Equal $demoCmd (Find-CommandInExpandedPath -Name 'demo' -Extensions @('.exe', '.cmd') -PathValue '%CQK_TEST_EXPAND_DIR%\bin') 'resolves bare command via Extensions'
+    Assert-Null (Find-CommandInExpandedPath -Name 'dir-as-file.exe' -PathValue '%CQK_TEST_EXPAND_DIR%\bin') 'ignores directories matching executable filename'
+    Assert-Null (Find-CommandInExpandedPath -Name 'tool.exe' -PathValue '%CQK_NO_SUCH_VAR_XYZ%\bin') 'returns null for unresolved env token'
+    Assert-Null (Find-CommandInExpandedPath -Name 'tool.exe' -PathValue 'rel\sub') 'ignores non-rooted relative path'
+    Assert-Null (Find-CommandInExpandedPath -Name 'tool.exe' -PathValue '\foo') 'ignores drive-relative path'
+    Assert-Null (Find-CommandInExpandedPath -Name '..\tool.exe' -PathValue '%CQK_TEST_EXPAND_DIR%\bin') 'rejects command names with path separators'
+
+    $env:Path = '%CQK_TEST_EXPAND_DIR%\bin'
+    $codexCfgAuto = New-TestConfig @{ codex = @{ command = 'auto' } }
+    $codexCfgNamed = New-TestConfig @{ codex = @{ command = 'demo' } }
+    Assert-Equal $codexCmd (Resolve-CodexCommand $codexCfgAuto) 'Resolve-CodexCommand auto resolves from unexpanded PATH'
+    Assert-Equal $demoCmd (Resolve-CodexCommand $codexCfgNamed) 'Resolve-CodexCommand explicit name resolves from unexpanded PATH'
+
+    $launchSpec = Resolve-ExecutableLaunchSpec -Executable 'tool.exe' -ArgumentList @('--check')
+    Assert-NotNull $launchSpec 'Resolve-ExecutableLaunchSpec resolves from unexpanded PATH'
+    Assert-Equal $toolExe $launchSpec.exe 'resolved exe path matches expanded target'
+    Assert-Equal '--check' $launchSpec.args[0] 'arguments preserved after unexpanded PATH fallback'
+} finally {
+    $env:Path = $savedPath
+    $env:APPDATA = $savedAppData
+    Remove-Item Env:CQK_TEST_EXPAND_DIR -ErrorAction SilentlyContinue
+    Remove-TestWorkspace $expandWs
+}
+
 $result = Get-TestResult
 if ($result.failures -gt 0) { Write-Host "common.test.ps1: $($result.failures) failure(s)" -ForegroundColor Red; exit 1 }
 exit 0

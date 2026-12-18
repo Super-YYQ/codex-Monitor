@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.10.0-beta — 2026-12-18
+
+- 新增可选的 Google Antigravity（AGY）仅代理额度监控与定时发送：复用轮询任务、Leader 选举与防重复 Claim 机制，独立隔离 AGY 退避、状态缓存和配置校验；`status.cmd` 按 Codex 与 AGY 分组展示状态并在首次轮询前即检查 CLI 可用性，支持 `status.cmd -Live` 只读探测。
+- 修复 Windows `PATH` 中包含未展开环境变量（例如用户 `Path` 在注册表中为 `REG_SZ` 时残留的 `%LOCALAPPDATA%\agy\bin`）导致找不到可执行文件的问题：在 `Get-Command` 未命中时，为 `Resolve-AgyCommand`、`Resolve-CodexCommand`、`Resolve-ExecutableLaunchSpec` 和 `Get-GitExe` 增加逐段展开 `%VAR%` 的兜底解析，无需改动本机 `PATH`。
+
+升级时保留 config.json、runtime/ 和 history/，覆盖程序后运行 apply-config.cmd。
+
 ## 0.9.3-beta — 2026-10-27
 
 - 每日定时恢复为到点调用一次，不因窗口已运行或尚未确认空闲而跳过；空闲判断仅用于到期补空档。

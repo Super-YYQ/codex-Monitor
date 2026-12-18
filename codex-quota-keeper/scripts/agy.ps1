@@ -2,6 +2,7 @@
 function Resolve-AgyCommand {
     $exe = Get-Command 'agy.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($exe) { return $exe.Source }
+    return (Find-CommandInExpandedPath -Name 'agy.exe')
 }
 
 function Invoke-AgyCli {
