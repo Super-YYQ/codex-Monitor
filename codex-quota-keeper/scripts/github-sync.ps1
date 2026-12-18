@@ -9,11 +9,13 @@ if (-not (Get-Command Get-KeeperRoot -ErrorAction SilentlyContinue)) {
 }
 
 function Test-GitAvailable {
-    return ($null -ne (Get-Command git -ErrorAction SilentlyContinue))
+    return ($null -ne (Get-GitExe))
 }
 
 function Get-GitExe {
-    return (Get-Command git -ErrorAction SilentlyContinue).Source
+    $git = Get-Command git -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($git) { return $git.Source }
+    return (Find-CommandInExpandedPath -Name 'git' -Extensions @('.exe', '.cmd', '.bat'))
 }
 
 function Get-OriginFingerprint {

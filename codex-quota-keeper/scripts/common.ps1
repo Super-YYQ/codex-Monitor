@@ -1326,6 +1326,64 @@ function Invoke-External {
     }
 }
 
+function Find-CommandInExpandedPath {
+    # Windows PATH entries stored as REG_SZ leave %VAR% tokens unexpanded.
+    # Resolve bare command names by expanding those tokens per entry.
+    param(
+        [string]$Name,
+        [string[]]$Extensions = @(),
+        [string]$PathValue = $env:Path
+    )
+    if ([string]::IsNullOrWhiteSpace($Name) -or [string]::IsNullOrWhiteSpace($PathValue)) { return $null }
+    if ($Name.IndexOfAny(@('\', '/')) -ge 0) { return $null }
+
+    $candidates = @()
+    if ([System.IO.Path]::GetExtension($Name)) {
+        $candidates = @($Name)
+    } else {
+        $extList = @()
+        $seen = @{}
+        $rawExts = if (@($Extensions).Count -gt 0) {
+            @($Extensions)
+        } else {
+            $fromEnv = if ($env:PATHEXT) { @($env:PATHEXT -split [System.IO.Path]::PathSeparator) } else { @() }
+            @($fromEnv + @('.exe', '.cmd', '.bat', '.ps1'))
+        }
+        foreach ($rawExt in $rawExts) {
+            $ext = "$rawExt".Trim()
+            if (-not $ext) { continue }
+            if (-not $ext.StartsWith('.')) { $ext = '.' + $ext }
+            $key = $ext.ToLowerInvariant()
+            if (-not $seen.ContainsKey($key)) {
+                $seen[$key] = $true
+                $extList += $ext
+            }
+        }
+        foreach ($ext in $extList) {
+            $candidates += ($Name + $ext)
+        }
+    }
+    if ($candidates.Count -eq 0) { return $null }
+
+    foreach ($rawEntry in ($PathValue -split [System.IO.Path]::PathSeparator)) {
+        $entry = $rawEntry.Trim().Trim('"')
+        if ([string]::IsNullOrWhiteSpace($entry) -or $entry -notmatch '%[^%]+%') { continue }
+        $expanded = [Environment]::ExpandEnvironmentVariables($entry).Trim().Trim('"')
+        if ([string]::IsNullOrWhiteSpace($expanded) -or $expanded -eq $entry -or $expanded -match '%[^%]+%') { continue }
+        try {
+            if (-not [System.IO.Path]::IsPathRooted($expanded)) { continue }
+            if ([System.IO.Path]::DirectorySeparatorChar -eq '\' -and $expanded -match '^[\\/][^\\/]') { continue }
+            foreach ($fileName in $candidates) {
+                $full = Join-Path $expanded $fileName
+                if (Test-Path -LiteralPath $full -PathType Leaf -ErrorAction SilentlyContinue) {
+                    return [System.IO.Path]::GetFullPath($full)
+                }
+            }
+        } catch { continue }
+    }
+    return $null
+}
+
 function Resolve-ExecutableLaunchSpec {
     # Unified external command launcher (audit plan v1.0 §9 / CQK-004).
     # npm on Windows exposes codex as codex.cmd, which fails when handed straight
@@ -1342,8 +1400,9 @@ function Resolve-ExecutableLaunchSpec {
         # Absolute/rooted paths are trusted and dispatched by extension (errors
         # surface at exec time); bare command names resolve through PATH.
         if (-not [System.IO.Path]::IsPathRooted($Executable)) {
-            $found = Get-Command $Executable -ErrorAction SilentlyContinue
-            if ($found -and $found.Source) { return (Resolve-ExecutableLaunchSpec -Executable $found.Source -ArgumentList $ArgumentList) }
+            $found = Get-Command $Executable -ErrorAction SilentlyContinue | Select-Object -First 1
+            $resolved = if ($found -and $found.Source) { $found.Source } else { Find-CommandInExpandedPath -Name $Executable }
+            if ($resolved) { return (Resolve-ExecutableLaunchSpec -Executable $resolved -ArgumentList $ArgumentList) }
             return $null
         }
     }
@@ -1374,9 +1433,10 @@ function Resolve-ExecutableLaunchSpec {
             return @{ exe = $comspec; args = @(); rawArgs = $raw }
         }
         default {
-            $found = Get-Command $Executable -ErrorAction SilentlyContinue
-            if ($found -and $found.Source -and $found.Source -ne $Executable) {
-                return (Resolve-ExecutableLaunchSpec -Executable $found.Source -ArgumentList $ArgumentList)
+            $found = Get-Command $Executable -ErrorAction SilentlyContinue | Select-Object -First 1
+            $resolved = if ($found -and $found.Source -and $found.Source -ne $Executable) { $found.Source } else { Find-CommandInExpandedPath -Name $Executable }
+            if ($resolved -and $resolved -ne $Executable) {
+                return (Resolve-ExecutableLaunchSpec -Executable $resolved -ArgumentList $ArgumentList)
             }
             return @{ exe = $Executable; args = $ArgumentList }
         }
@@ -1391,10 +1451,12 @@ function Resolve-CodexCommand {
         if (Test-Path -LiteralPath $cmd) { return $cmd }
         $found = Get-Command $cmd -ErrorAction SilentlyContinue
         if ($found) { return $found.Source }
-        return $null
+        return (Find-CommandInExpandedPath -Name $cmd)
     }
     $found = Get-Command 'codex' -ErrorAction SilentlyContinue
     if ($found) { return $found.Source }
+    $expanded = Find-CommandInExpandedPath -Name 'codex' -Extensions @('.exe', '.ps1', '.cmd', '.bat')
+    if ($expanded) { return $expanded }
     $local = Join-Path $env:APPDATA 'npm\codex.cmd'
     if (Test-Path -LiteralPath $local) { return $local }
     return $null

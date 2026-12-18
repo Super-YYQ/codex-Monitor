@@ -4,6 +4,28 @@ foreach ($module in 'common','leader-lease','global-backoff','anchor-claim','agy
     . "$PSScriptRoot/../scripts/$module.ps1"
 }
 
+Start-TestGroup 'AGY: Resolve-AgyCommand expands unexpanded PATH tokens'
+$agyPathWs = New-TestWorkspace
+$savedAgyPath = $env:Path
+try {
+    $agyBinDir = Join-Path $agyPathWs 'bin'
+    $null = New-Item -ItemType Directory -Path $agyBinDir -Force
+    $agyExePath = [System.IO.Path]::GetFullPath((Join-Path $agyBinDir 'agy.exe'))
+    [System.IO.File]::WriteAllText($agyExePath, '')
+
+    $env:CQK_TEST_AGY_DIR = $agyPathWs
+    $env:Path = '%CQK_TEST_AGY_DIR%\bin'
+    Assert-Null (Get-Command 'agy.exe' -CommandType Application -ErrorAction SilentlyContinue) 'Get-Command does not resolve unexpanded PATH'
+    Assert-Equal $agyExePath (Resolve-AgyCommand) 'Resolve-AgyCommand falls back to expanding PATH env tokens'
+
+    $env:Path = '%CQK_TEST_AGY_MISSING_XYZ%\bin'
+    Assert-Null (Resolve-AgyCommand) 'Resolve-AgyCommand returns null when expanded path is unresolved or missing'
+} finally {
+    $env:Path = $savedAgyPath
+    Remove-Item Env:CQK_TEST_AGY_DIR -ErrorAction SilentlyContinue
+    Remove-TestWorkspace $agyPathWs
+}
+
 # Replace only the executable boundary. No installed CLI or external account needed.
 function Resolve-AgyCommand { if (!$script:missingCli) { return 'mock-agy.exe' } }
 function Invoke-External {
